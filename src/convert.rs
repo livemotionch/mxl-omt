@@ -83,7 +83,11 @@ pub fn uyvy_to_v210(src: &[u8], stride: usize, width: usize, height: usize, dst:
         let d = &mut dst[y * lb..(y + 1) * lb];
         for (sb, db) in s.chunks_exact(12).zip(d.chunks_exact_mut(16)).take(full) {
             for i in 0..4 {
-                let v = word((sb[3 * i] as u32) << 2, (sb[3 * i + 1] as u32) << 2, (sb[3 * i + 2] as u32) << 2);
+                let v = word(
+                    (sb[3 * i] as u32) << 2,
+                    (sb[3 * i + 1] as u32) << 2,
+                    (sb[3 * i + 2] as u32) << 2,
+                );
                 db[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -105,7 +109,13 @@ pub fn p216_to_v210(src: &[u8], stride: usize, width: usize, height: usize, dst:
         let c16 = |i: usize| u16::from_le_bytes([cr[2 * i], cr[2 * i + 1]]) as u32 >> 6;
         // Sample k of the UYVY sequence: odd k is luma k/2, even k chroma
         // (pair k/4: Cb at 4q, Cr at 4q+2 → CbCr plane index k/2).
-        pack_row(&mut dst[y * lb..(y + 1) * lb], n, |k| if k & 1 == 1 { y16(k >> 1) } else { c16(k >> 1) });
+        pack_row(&mut dst[y * lb..(y + 1) * lb], n, |k| {
+            if k & 1 == 1 {
+                y16(k >> 1)
+            } else {
+                c16(k >> 1)
+            }
+        });
     }
 }
 
@@ -130,11 +140,17 @@ pub fn v210_to_uyvy(src: &[u8], width: usize, height: usize, dst: &mut [u8]) {
             done_words = unsafe { crate::simd::unpack_words_u8_avx2(&s[..4 * (n / 3)], d) };
         }
         let skip = done_words / 4;
-        for (sb, db) in s.chunks_exact(16).zip(d.chunks_exact_mut(12)).take(full).skip(skip) {
+        for (sb, db) in s
+            .chunks_exact(16)
+            .zip(d.chunks_exact_mut(12))
+            .take(full)
+            .skip(skip)
+        {
             let sb: &[u8; 16] = sb.try_into().unwrap();
             let mut o = [0u8; 12];
             for i in 0..4 {
-                let v = u32::from_le_bytes([sb[4 * i], sb[4 * i + 1], sb[4 * i + 2], sb[4 * i + 3]]);
+                let v =
+                    u32::from_le_bytes([sb[4 * i], sb[4 * i + 1], sb[4 * i + 2], sb[4 * i + 3]]);
                 o[3 * i] = r8(v);
                 o[3 * i + 1] = r8(v >> 10);
                 o[3 * i + 2] = r8(v >> 20);
@@ -160,8 +176,15 @@ pub fn v210_to_p216(src: &[u8], width: usize, height: usize, dst: &mut [u8]) {
         let yr = &mut yp[y * stride..(y + 1) * stride];
         let cr = &mut cp[y * stride..(y + 1) * stride];
         // 6 pixels per block: 6 luma (12 bytes) and 6 chroma (12 bytes).
-        for ((sb, yb), cb) in s.chunks_exact(16).zip(yr.chunks_exact_mut(12)).zip(cr.chunks_exact_mut(12)).take(full) {
-            let w = |i: usize| u32::from_le_bytes([sb[4 * i], sb[4 * i + 1], sb[4 * i + 2], sb[4 * i + 3]]);
+        for ((sb, yb), cb) in s
+            .chunks_exact(16)
+            .zip(yr.chunks_exact_mut(12))
+            .zip(cr.chunks_exact_mut(12))
+            .take(full)
+        {
+            let w = |i: usize| {
+                u32::from_le_bytes([sb[4 * i], sb[4 * i + 1], sb[4 * i + 2], sb[4 * i + 3]])
+            };
             let (w0, w1, w2, w3) = (w(0), w(1), w(2), w(3));
             // samples: Cb0 Y0 Cr0 | Y1 Cb2 Y2 | Cr2 Y3 Cb4 | Y4 Cr4 Y5
             let ys = [w0 >> 10, w1, w1 >> 20, w2 >> 10, w3, w3 >> 20];
@@ -192,7 +215,13 @@ pub fn v210_black(width: usize, height: usize, dst: &mut [u8]) {
     let n = 2 * width;
     let lb = v210_line_bytes(width);
     for y in 0..height {
-        pack_row(&mut dst[y * lb..(y + 1) * lb], n, |k| if k & 1 == 1 { 64 } else { 512 });
+        pack_row(&mut dst[y * lb..(y + 1) * lb], n, |k| {
+            if k & 1 == 1 {
+                64
+            } else {
+                512
+            }
+        });
     }
 }
 
@@ -258,7 +287,11 @@ impl Planar {
         let cw = w.div_ceil(2);
         let lb = v210_line_bytes(w);
         for row in 0..self.height {
-            let (y, cb, cr) = (&self.y[row * w..], &self.cb[row * cw..], &self.cr[row * cw..]);
+            let (y, cb, cr) = (
+                &self.y[row * w..],
+                &self.cb[row * cw..],
+                &self.cr[row * cw..],
+            );
             pack_row(&mut dst[row * lb..(row + 1) * lb], n, |k| {
                 (match k & 3 {
                     0 => cb[k >> 2],
@@ -328,12 +361,17 @@ mod tests {
         let n = 2 * w;
         let lb = v210_line_bytes(w);
         for y in 0..h {
-            pack_row(&mut v[y * lb..(y + 1) * lb], n, |k| ((k * 37 + y * 11) % 1024) as u32);
+            pack_row(&mut v[y * lb..(y + 1) * lb], n, |k| {
+                ((k * 37 + y * 11) % 1024) as u32
+            });
         }
         let mut p = vec![0u8; 4 * w * h];
         v210_to_p216(&v, w, h, &mut p);
         // Y of pixel 1 is sample 3
-        assert_eq!(u16::from_le_bytes([p[2], p[3]]) >> 6, (3 * 37 % 1024) as u16);
+        assert_eq!(
+            u16::from_le_bytes([p[2], p[3]]) >> 6,
+            (3 * 37 % 1024) as u16
+        );
         let mut v2 = vec![0u8; v210_frame_bytes(w, h)];
         p216_to_v210(&p, 2 * w, w, h, &mut v2);
         assert_eq!(v, v2);
@@ -351,7 +389,9 @@ mod tests {
         uyvy_to_v210(&src, 2 * w, w, h, &mut b);
         assert_eq!(a, b);
         // flat grey stays flat when scaled
-        let grey: Vec<u8> = (0..1280 * 720 * 2).map(|i| if i % 2 == 0 { 128 } else { 100 }).collect();
+        let grey: Vec<u8> = (0..1280 * 720 * 2)
+            .map(|i| if i % 2 == 0 { 128 } else { 100 })
+            .collect();
         p.load(&grey, 2560, 1280, 720, false);
         let mut out = Planar::default();
         p.scale_into(&mut out, 1920, 1080);
@@ -377,7 +417,9 @@ mod bench {
         let (n, lb) = (2 * width, v210_line_bytes(width));
         for y in 0..height {
             let d = &mut dst[y * n..(y + 1) * n];
-            unpack_row(&src[y * lb..(y + 1) * lb], n, |k, v| d[k] = ((v + 2) >> 2).min(255) as u8);
+            unpack_row(&src[y * lb..(y + 1) * lb], n, |k, v| {
+                d[k] = ((v + 2) >> 2).min(255) as u8
+            });
         }
     }
 
@@ -399,7 +441,9 @@ mod bench {
             }
             println!("{name}: {best:.2} ms (best of 100)");
         };
-        t("uyvy→v210", &mut || uyvy_to_v210(&uyvy, 2 * w, w, h, &mut v));
+        t("uyvy→v210", &mut || {
+            uyvy_to_v210(&uyvy, 2 * w, w, h, &mut v)
+        });
         t("v210→uyvy", &mut || v210_to_uyvy(&v, w, h, &mut u));
         let mut u2 = vec![0u8; 2 * w * h];
         v210_to_uyvy_scalar(&v, w, h, &mut u2);

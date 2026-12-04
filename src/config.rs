@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::channel::{self, ChannelSpec, Direction};
 use crate::mxlio::flowdef::VideoFormat;
 
 /// What an OMT input writes while its source is gone.
@@ -29,22 +30,14 @@ pub enum OutPixel {
 }
 
 #[derive(Debug, Clone)]
-pub struct InputConfig {
-    /// OMT address (`HOST (Name)` or `omt://host:port`); empty: not connected
-    pub source: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct OutputConfig {
-    /// OMT source name (the address becomes `HOST (name)`)
-    pub name: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct Config {
     pub format: VideoFormat,
-    pub inputs: Vec<InputConfig>,
-    pub outputs: Vec<OutputConfig>,
+    /// The OMT inputs and outputs at start (`OMT_CHANNELS_JSON`, else
+    /// `OMT_INPUTS` / `OMT_OUTPUTS` as channels `1`, `2`, …)
+    pub channels: Vec<ChannelSpec>,
+    /// `OMT_CHANNELS_JSON` as given (channel mode); `None`: the numbered
+    /// inputs/outputs of `OMT_INPUTS` / `OMT_OUTPUTS`
+    pub channels_seed: Option<String>,
     /// Prefix of every NMOS label of this instance (`OMT` → `OMT In 1 Video`)
     pub label: String,
     pub nmos_label: String,
@@ -79,11 +72,52 @@ pub struct Config {
     pub omt_port_start: Option<i32>,
     pub omt_port_end: Option<i32>,
     pub omt_log_file: Option<String>,
+    /// Discovered sources (`OMT_DISCOVERED`): every OMT source found gets a
+    /// video and an audio Sender, off until a controller enables one
+    /// (IS-05 `master_enable`); only then is it received and converted
+    pub discovered: Discovered,
     pub log_level: String,
 }
 
+/// Settings of the discovered sources (`OMT_DISCOVERED*`).
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    pub enabled: bool,
+    /// `*` globs on the full OMT name (`HOST (Name)`) that are left out
+    pub exclude: Vec<String>,
+    /// Most sources registered at once
+    pub max: usize,
+    /// Most of them received at once
+    pub max_running: usize,
+    /// A source discovery no longer lists is removed after this (an
+    /// enabled one stays, marked offline)
+    pub grace: Duration,
+    /// A disabled source keeps running this long (a quick re-take does not
+    /// reconnect)
+    pub linger: Duration,
+    /// How often the source list is read
+    pub interval: Duration,
+}
+
+impl Default for Discovered {
+    fn default() -> Self {
+        Discovered {
+            enabled: false,
+            exclude: Vec::new(),
+            max: 256,
+            max_running: 32,
+            grace: Duration::from_secs(30),
+            linger: Duration::from_secs(10),
+            interval: Duration::from_secs(2),
+        }
+    }
+}
+
 fn var(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
@@ -111,62 +145,105 @@ fn ranged(name: &str, default: usize, lo: usize, hi: usize) -> Result<usize, Str
 }
 
 fn quality(name: &str, default: &str) -> Result<i32, String> {
-    match var(name).unwrap_or_else(|| default.into()).to_ascii_lowercase().as_str() {
+    match var(name)
+        .unwrap_or_else(|| default.into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "default" | "auto" => Ok(0),
         "low" => Ok(1),
         "medium" => Ok(50),
         "high" => Ok(100),
-        v => Err(format!("{name}={v:?}: expected default, low, medium or high")),
+        v => Err(format!(
+            "{name}={v:?}: expected default, low, medium or high"
+        )),
     }
 }
 
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let format = VideoFormat::parse(&var("VIDEO_FORMAT").unwrap_or_else(|| "1080p50".into()))?;
-        let scan_path = PathBuf::from(var("MXL_DOMAIN_SCAN_PATH").unwrap_or_else(|| "/Volumes/mxl".into()));
+        let scan_path =
+            PathBuf::from(var("MXL_DOMAIN_SCAN_PATH").unwrap_or_else(|| "/Volumes/mxl".into()));
         let output_domain_dir = PathBuf::from(
-            var("MXL_OUTPUT_DOMAIN_DIR").unwrap_or_else(|| scan_path.join("omt-bridge").to_string_lossy().into()),
+            var("MXL_OUTPUT_DOMAIN_DIR")
+                .unwrap_or_else(|| scan_path.join("omt-bridge").to_string_lossy().into()),
         );
         let seed = var("NMOS_SEED").unwrap_or_else(|| "lm-mxl-omt".into());
         let output_domain_id = mxl_nmos::ids::derive_id(&seed, "mxl-output-domain");
-        let n_in = ranged("OMT_INPUTS", 1, 0, 32)?;
-        let n_out = ranged("OMT_OUTPUTS", 1, 0, 32)?;
-        if n_in + n_out == 0 {
-            return Err("OMT_INPUTS and OMT_OUTPUTS are both 0".into());
-        }
         let label = var("OMT_LABEL_PREFIX").unwrap_or_else(|| "OMT".into());
-        let inputs = (1..=n_in)
-            .map(|i| InputConfig {
-                source: var(&format!("OMT_IN{i}_SOURCE")).unwrap_or_default(),
-            })
-            .collect();
-        let outputs = (1..=n_out)
-            .map(|i| OutputConfig {
-                name: var(&format!("OMT_OUT{i}_NAME")).unwrap_or_else(|| format!("{label} Out {i}")),
-            })
-            .collect::<Vec<_>>();
-        for (i, a) in outputs.iter().enumerate() {
-            if outputs[..i].iter().any(|b| b.name == a.name) {
-                return Err(format!("OMT_OUT{}_NAME {:?} is used twice", i + 1, a.name));
+        let channels_seed = var("OMT_CHANNELS_JSON");
+        let channels = match &channels_seed {
+            Some(json) => {
+                channel::parse_list(json).map_err(|e| format!("OMT_CHANNELS_JSON: {e}"))?
             }
-        }
+            None => {
+                let n_in = ranged("OMT_INPUTS", 1, 0, 32)?;
+                let n_out = ranged("OMT_OUTPUTS", 1, 0, 32)?;
+                if n_in + n_out == 0 {
+                    return Err(
+                        "OMT_INPUTS and OMT_OUTPUTS are both 0 (set OMT_CHANNELS_JSON to start without channels)".into(),
+                    );
+                }
+                let mut list: Vec<ChannelSpec> = (1..=n_in)
+                    .map(|i| ChannelSpec {
+                        id: i.to_string(),
+                        label: format!("{label} In {i}"),
+                        direction: Direction::Input,
+                        enabled: true,
+                        source: var(&format!("OMT_IN{i}_SOURCE")).unwrap_or_default(),
+                        name: String::new(),
+                    })
+                    .collect();
+                list.extend((1..=n_out).map(|i| {
+                    ChannelSpec {
+                        id: i.to_string(),
+                        label: format!("{label} Out {i}"),
+                        direction: Direction::Output,
+                        enabled: true,
+                        source: String::new(),
+                        name: var(&format!("OMT_OUT{i}_NAME"))
+                            .unwrap_or_else(|| format!("{label} Out {i}")),
+                    }
+                }));
+                // Input and output ids may be equal here (keys differ).
+                for (i, a) in list.iter().enumerate() {
+                    if a.direction == Direction::Output
+                        && list[..i]
+                            .iter()
+                            .any(|b| b.direction == Direction::Output && b.name == a.name)
+                    {
+                        return Err(format!("OMT_OUT{}_NAME {:?} is used twice", a.id, a.name));
+                    }
+                }
+                list
+            }
+        };
         let in_loss = match var("OMT_IN_LOSS").as_deref() {
             None | Some("hold") => LossMode::Hold,
             Some("black") => LossMode::Black,
             Some(v) => return Err(format!("OMT_IN_LOSS={v:?}: expected hold or black")),
         };
-        let out_pixel = match var("OMT_OUT_PIXEL").map(|v| v.to_ascii_lowercase()).as_deref() {
+        let out_pixel = match var("OMT_OUT_PIXEL")
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
             None | Some("uyvy") => OutPixel::Uyvy,
             Some("p216") => OutPixel::P216,
             Some(v) => return Err(format!("OMT_OUT_PIXEL={v:?}: expected uyvy or p216")),
         };
         let port = |n: &str| -> Result<Option<i32>, String> {
-            var(n).map(|v| v.parse::<i32>().map_err(|_| format!("{n}={v:?} is not a port"))).transpose()
+            var(n)
+                .map(|v| {
+                    v.parse::<i32>()
+                        .map_err(|_| format!("{n}={v:?} is not a port"))
+                })
+                .transpose()
         };
         Ok(Config {
             format,
-            inputs,
-            outputs,
+            channels,
+            channels_seed,
             nmos_label: var("NMOS_LABEL").unwrap_or_else(|| "OMT bridge".into()),
             label,
             nmos_port: parse("NMOS_PORT", 3334)?,
@@ -194,6 +271,22 @@ impl Config {
             omt_port_start: port("OMT_PORT_START")?,
             omt_port_end: port("OMT_PORT_END")?,
             omt_log_file: var("OMT_LOG_FILE"),
+            discovered: Discovered {
+                enabled: boolean("OMT_DISCOVERED", false)?,
+                exclude: var("OMT_DISCOVERED_EXCLUDE")
+                    .map(|v| {
+                        v.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                max: ranged("OMT_DISCOVERED_MAX", 256, 1, 4096)?,
+                max_running: ranged("OMT_DISCOVERED_RUNNING_MAX", 32, 1, 256)?,
+                grace: Duration::from_secs(parse("OMT_DISCOVERED_GRACE_S", 30)?),
+                linger: Duration::from_secs(parse("OMT_DISCOVERED_LINGER_S", 10)?),
+                interval: Duration::from_secs(2),
+            },
             log_level: var("LOG_LEVEL").unwrap_or_else(|| "info".into()),
         })
     }

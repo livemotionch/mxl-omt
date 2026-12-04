@@ -19,6 +19,13 @@ functions and is routed with NMOS IS-04/IS-05 like them.
 - **NMOS** (BCP-007-03, the `mxl-nmos` crate as in lm-mxl-mixer): one node and
   device; per OMT input an IS-04 video and audio **sender**, per OMT output an
   IS-05 video and audio **receiver**. The crosspoint or `route.py` routes them.
+- **Channels** (0.2.0): with `OMT_CHANNELS_JSON` the inputs and outputs are
+  named channels, added, changed and removed at run time through
+  `/api/v1/channels` while the others keep running (the livemixer
+  orchestrator's pooled model, as lm-mxl-ndi). See [Channels](#channels).
+- **Discovered sources** (0.2.0, `OMT_DISCOVERED=true`): every OMT source
+  found is offered in NMOS and received only while a controller enables
+  it. See [Discovered sources](#discovered-sources).
 - Status web page and JSON (`/api/status`): per input and output the state,
   fps, dropped / repeated / black frames, latency, OMT bandwidth, codec
   times; per-thread CPU. `/metrics` for Prometheus.
@@ -82,11 +89,58 @@ multicast): `OMT_DISCOVERY_SERVER=omt://host:port` (an
 or give inputs `omt://host:port` directly. Senders listen on
 `OMT_PORT_START`…`OMT_PORT_END` (one port each).
 
+## Channels
+
+`OMT_CHANNELS_JSON` (an array, or `{"channels": [...]}`) replaces
+`OMT_INPUTS` / `OMT_OUTPUTS` and may be empty. A channel:
+
+```json
+{"id": "cam-omt", "label": "cam-omt", "direction": "input",  "enabled": true, "omt": {"source": "HOST (Name)"}}
+{"id": "pgm-omt", "label": "pgm-omt", "direction": "output", "enabled": true, "omt": {"name": "PGM"}}
+```
+
+As lm-mxl-ndi's channels: `id` 1-64 letters, digits, `-`, `_`, `.`;
+`label` (default the id) names the NMOS resources (`<label> Video` /
+`<label> Audio`, group hint `<label>:Video|Audio`); NMOS and MXL flow IDs
+derive from the node seed and `in-<id>` / `out-<id>` (with `OMT_INPUTS` /
+`OMT_OUTPUTS` the channels are `1`, `2`, … labelled `OMT In 1`, …: the IDs of
+0.1). `GET|POST /api/v1/channels`, `GET|PUT|DELETE /api/v1/channels/{id}`;
+an input's source and `enabled` and an output's name and `enabled` change
+live. The list is saved to `OMT_STATE_DIR/channels.json` with the seed it
+started from (the saved list wins while the environment holds the same seed).
+
+## Discovered sources
+
+With `OMT_DISCOVERED=true` every OMT source discovery finds is offered in
+NMOS without being received: a video and an audio Sender per source
+(`HOST (Name) Video` / `Audio`), **off** (IS-05 `master_enable: false`) and
+without MXL flows. A controller that routes one first enables its Sender
+(the livemixer orchestrator does this by itself); only then does the bridge
+make the flows, connect and convert. With neither Sender enabled the input
+keeps running for `OMT_DISCOVERED_LINGER_S`, then stops and its flows go.
+
+- NMOS keys `src-<12 hex>` derive from the OMT name: a source keeps its IDs
+  when it goes away and comes back, and across restarts.
+- Sender tags: `urn:x-livemotion:source` (the full name),
+  `urn:x-livemotion:source-name` (the name in brackets),
+  `urn:x-livemotion:source-host` (the machine), `urn:x-livemotion:offline`
+  (`true`) while discovery has lost it.
+- A source gone from discovery for `OMT_DISCOVERED_GRACE_S` is removed
+  **unless one of its Senders is enabled**: then it stays, tagged offline,
+  writes black and silence and reconnects by itself when it is back.
+- The enabled ones are saved (`OMT_STATE_DIR/discovered.json`) and come back
+  enabled after a restart.
+- Left out: the bridge's own outputs and names matching
+  `OMT_DISCOVERED_EXCLUDE`. At most `OMT_DISCOVERED_MAX` offered and
+  `OMT_DISCOVERED_RUNNING_MAX` received at once.
+- `GET /api/v1/discovered`; also `discovered` in `/api/status`.
+
 ## Configuration
 
 | Variable | Default | |
 |---|---|---|
 | `VIDEO_FORMAT` | `1080p50` | House format of the input flows (720/1080/2160, p23.98…p60) |
+| `OMT_CHANNELS_JSON` | – | The inputs and outputs as channels (see [Channels](#channels)); set: `OMT_INPUTS`, `OMT_OUTPUTS`, `OMT_IN<n>_SOURCE`, `OMT_OUT<n>_NAME` are ignored |
 | `OMT_INPUTS` / `OMT_OUTPUTS` | 1 / 1 | Number of OMT inputs and outputs (0–32) |
 | `OMT_IN<n>_SOURCE` | – | Source of input n: `HOST (Name)` or `omt://host:port`. Also set at run time in the UI / `PUT /api/inputs/<n>` (saved in `OMT_STATE_DIR/sources.json`; the environment wins at start) |
 | `OMT_OUT<n>_NAME` | `<prefix> Out <n>` | OMT source name of output n |
@@ -113,6 +167,12 @@ or give inputs `omt://host:port` directly. Senders listen on
 | `MXL_HISTORY_MS` | 200 | Ring length of a new output domain |
 | `MXL_CLEANUP_ON_EXIT` | false | Remove the output domain on exit |
 | `OMT_STATE_DIR` | `/config` | Sources and IS-05 connections, kept across restarts |
+| `OMT_DISCOVERED` | false | Offer every discovered source, received only while enabled |
+| `OMT_DISCOVERED_EXCLUDE` | – | `*` globs on the full OMT name (`HOST (Name)`, case-insensitive) left out, comma separated |
+| `OMT_DISCOVERED_MAX` | 256 | Most sources offered |
+| `OMT_DISCOVERED_RUNNING_MAX` | 32 | Most discovered sources received at once |
+| `OMT_DISCOVERED_GRACE_S` | 30 | A source gone this long is removed (an enabled one stays, offline) |
+| `OMT_DISCOVERED_LINGER_S` | 10 | A disabled source keeps running this long |
 
 Exit codes: 0, 75 (port, libmxl or libomt unavailable), 78 (configuration),
 143 (SIGTERM).
@@ -131,6 +191,10 @@ and libomt (.NET 8 SDK, NativeAOT → `libomt.so`; the runtime needs only
 `docker run --rm --network host --entrypoint omtrecvtest lm-mxl-omt:dev`).
 
 Next to mxl-stack's single-host compose: `deploy/compose.single-host.yaml`.
+
+CI (lmjob, `.lmjob.yml`, `scripts/ci/image.sh`) builds the image into
+`registry.apps2.livemotion.ch/livemotion/lm-mxl-omt`: `git-<sha7>` on pushes
+to main, `X.Y.Z` on tags `vX.Y.Z`.
 
 Local development: `cargo test` (conversions, FFI layout) needs neither
 libmxl nor libomt.

@@ -13,7 +13,10 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mxl_sys::{FlowConfigInfo, FlowReader, FlowRuntimeInfo, FlowWriter, GrainInfo, Instance as RawInstance, Rational};
+use mxl_sys::{
+    FlowConfigInfo, FlowReader, FlowRuntimeInfo, FlowWriter, GrainInfo, Instance as RawInstance,
+    Rational,
+};
 use uuid::Uuid;
 
 /// libmxl, found through the dynamic linker (the image installs it in the
@@ -128,6 +131,12 @@ impl Instance {
         }))
     }
 
+    /// Deletes the domain's flows no reader or writer holds any more (a
+    /// removed channel's flows).
+    pub fn garbage_collect(&self) -> Result<(), MxlError> {
+        check(unsafe { self.api.garbage_collect_flows(self.raw) })
+    }
+
     /// The flow definition (JSON) of a flow in this domain.
     pub fn flow_def(&self, flow: Uuid) -> Result<String, MxlError> {
         let id = CString::new(flow.to_string()).unwrap();
@@ -179,7 +188,10 @@ impl Instance {
         let id = CString::new(flow.to_string()).unwrap();
         let o = CString::new("").unwrap();
         let mut raw: FlowReader = std::ptr::null_mut();
-        check(unsafe { self.api.create_flow_reader(self.raw, id.as_ptr(), o.as_ptr(), &mut raw) })?;
+        check(unsafe {
+            self.api
+                .create_flow_reader(self.raw, id.as_ptr(), o.as_ptr(), &mut raw)
+        })?;
         if raw.is_null() {
             return Err(MxlError::FlowNotFound);
         }
@@ -262,13 +274,21 @@ impl VideoReader {
     /// The head index (the newest grain written).
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_runtime_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_runtime_info(self.raw, &mut info)
+        })?;
         Ok(info.headIndex)
     }
 
     pub fn grain_rate(&self) -> Result<Rational, MxlError> {
         let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_config_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_config_info(self.raw, &mut info)
+        })?;
         Ok(info.common.grainRate)
     }
 
@@ -336,7 +356,9 @@ impl VideoReader {
 impl Drop for VideoReader {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_reader(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_reader(self.instance.raw, self.raw);
         }
     }
 }
@@ -356,10 +378,18 @@ impl RawWriter {
     }
 
     /// Open grain `index`, let `f` fill its payload, commit it whole.
-    pub fn write_grain<R>(&mut self, index: u64, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, MxlError> {
+    pub fn write_grain<R>(
+        &mut self,
+        index: u64,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, MxlError> {
         let mut info: GrainInfo = unsafe { std::mem::zeroed() };
         let mut ptr: *mut u8 = std::ptr::null_mut();
-        check(unsafe { self.instance.api.flow_writer_open_grain(self.raw, index, &mut info, &mut ptr) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_grain(self.raw, index, &mut info, &mut ptr)
+        })?;
         if ptr.is_null() {
             unsafe { self.instance.api.flow_writer_cancel_grain(self.raw) };
             return Err(MxlError::InvalidArg);
@@ -381,7 +411,11 @@ impl RawWriter {
         f: impl FnOnce(&mut [(&mut [f32], &mut [f32])]),
     ) -> Result<(), MxlError> {
         let mut buf: mxl_sys::MutableWrappedMultiBufferSlice = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_writer_open_samples(self.raw, index, count, &mut buf) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_writer_open_samples(self.raw, index, count, &mut buf)
+        })?;
         let channels = buf.count;
         let mut slices: Vec<(&mut [f32], &mut [f32])> = (0..channels)
             .map(|c| unsafe {
@@ -401,7 +435,9 @@ impl RawWriter {
 impl Drop for RawWriter {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_writer(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_writer(self.instance.raw, self.raw);
         }
     }
 }
@@ -419,7 +455,11 @@ unsafe impl Send for AudioReader {}
 impl AudioReader {
     pub fn head(&self) -> Result<u64, MxlError> {
         let mut info: FlowRuntimeInfo = unsafe { std::mem::zeroed() };
-        check(unsafe { self.instance.api.flow_reader_get_runtime_info(self.raw, &mut info) })?;
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_runtime_info(self.raw, &mut info)
+        })?;
         Ok(info.headIndex)
     }
 
@@ -434,7 +474,9 @@ impl AudioReader {
         };
         match check(status) {
             Ok(()) => {}
-            Err(MxlError::TooEarly) | Err(MxlError::TooLate) | Err(MxlError::Timeout) => return Ok(false),
+            Err(MxlError::TooEarly) | Err(MxlError::TooLate) | Err(MxlError::Timeout) => {
+                return Ok(false)
+            }
             Err(e) => return Err(e),
         }
         for (c, o) in out.iter_mut().enumerate().take(buf.count) {
@@ -455,7 +497,9 @@ impl AudioReader {
 impl Drop for AudioReader {
     fn drop(&mut self) {
         unsafe {
-            self.instance.api.release_flow_reader(self.instance.raw, self.raw);
+            self.instance
+                .api
+                .release_flow_reader(self.instance.raw, self.raw);
         }
     }
 }
@@ -469,5 +513,7 @@ pub fn flow_dir(domain: &Path, flow: Uuid) -> PathBuf {
 /// re-created by a restarted writer.
 pub fn flow_inode(domain: &Path, flow: Uuid) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(flow_dir(domain, flow).join("data")).ok().map(|m| m.ino())
+    std::fs::metadata(flow_dir(domain, flow).join("data"))
+        .ok()
+        .map(|m| m.ino())
 }

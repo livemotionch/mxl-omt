@@ -8,12 +8,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lm_mxl_omt::channels::Channels;
 use lm_mxl_omt::config::Config;
-use lm_mxl_omt::input::Input;
+use lm_mxl_omt::discovered::Discovered;
 use lm_mxl_omt::mxlio::{self, domain};
-use lm_mxl_omt::output::Output;
 use lm_mxl_omt::state::Shared;
-use lm_mxl_omt::{api, nmos, omt};
+use lm_mxl_omt::{api, channel, nmos, omt};
 
 const EX_CONFIG: u8 = 78;
 const EX_UNAVAILABLE: u8 = 75;
@@ -36,9 +36,16 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::new(format!("{},hyper=warn", config.log_level)))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(format!(
+            "{},hyper=warn",
+            config.log_level
+        )))
         .init();
-    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
         Ok(r) => r,
         Err(e) => return fail(EX_UNAVAILABLE, format!("tokio runtime: {e}")),
     };
@@ -47,11 +54,24 @@ fn main() -> ExitCode {
 
 async fn run(config: Config) -> ExitCode {
     tracing::info!(
-        "lm-mxl-omt {} starting: {}, {} OMT input(s), {} OMT output(s)",
+        "lm-mxl-omt {} starting: {}, {} OMT input(s), {} OMT output(s){}",
         api::VERSION,
         config.format.name(),
-        config.inputs.len(),
-        config.outputs.len()
+        config
+            .channels
+            .iter()
+            .filter(|c| c.direction == channel::Direction::Input)
+            .count(),
+        config
+            .channels
+            .iter()
+            .filter(|c| c.direction == channel::Direction::Output)
+            .count(),
+        if config.channels_seed.is_some() {
+            " (OMT_CHANNELS_JSON)"
+        } else {
+            ""
+        }
     );
     let tai_offset_s = mxl_nmos::clock::tai_utc_offset_secs();
     if tai_offset_s != mxl_nmos::clock::TAI_UTC_OFFSET_SECS as i64 {
@@ -64,7 +84,10 @@ async fn run(config: Config) -> ExitCode {
         return fail(EX_CONFIG, e);
     }
     if let Err(e) = std::fs::create_dir_all(&config.state_dir) {
-        return fail(EX_CONFIG, format!("OMT_STATE_DIR {}: {e}", config.state_dir.display()));
+        return fail(
+            EX_CONFIG,
+            format!("OMT_STATE_DIR {}: {e}", config.state_dir.display()),
+        );
     }
     let api = match mxlio::load() {
         Ok(a) => a,
@@ -94,7 +117,10 @@ async fn run(config: Config) -> ExitCode {
             s => s,
         }
     );
-    for (name, port) in [("WEB_PORT", config.web_port), ("NMOS_PORT", config.nmos_port)] {
+    for (name, port) in [
+        ("WEB_PORT", config.web_port),
+        ("NMOS_PORT", config.nmos_port),
+    ] {
         if let Err(e) = std::net::TcpListener::bind(("0.0.0.0", port)) {
             return fail(EX_UNAVAILABLE, format!("cannot bind {name} {port}: {e}"));
         }
@@ -132,47 +158,80 @@ async fn run(config: Config) -> ExitCode {
         fail(code, msg)
     };
 
-    // Input sources: the environment, else what the API set last time.
-    let sources_path = config.state_dir.join("sources.json");
-    let saved: Vec<String> = std::fs::read(&sources_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let sources: Vec<String> = config
-        .inputs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if !c.source.is_empty() {
-                c.source.clone()
-            } else {
-                saved.get(i).cloned().unwrap_or_default()
-            }
-        })
-        .collect();
-    let shared = Shared::new(sources, config.outputs.len());
-    let config = Arc::new(config);
-
-    let mut inputs = Vec::new();
-    for i in 0..config.inputs.len() {
-        match Input::new(&api, &omt, &config.output_domain_dir, config.clone(), shared.clone(), i) {
-            Ok(x) => inputs.push(x),
-            Err(e) => return abort(&config, EX_CONFIG, format!("input {}: {e}", i + 1)),
-        }
-    }
-    let mut outputs = Vec::new();
-    for i in 0..config.outputs.len() {
-        match Output::new(&api, &omt, config.clone(), shared.clone(), i) {
-            Ok(x) => outputs.push(x),
-            Err(e) => return abort(&config, EX_UNAVAILABLE, format!("output {}: {e}", i + 1)),
-        }
-    }
-
+    let shared = Shared::new();
     let connections_path = config.state_dir.join("connections.json");
     let node = match nmos::build(&config, shared.clone(), connections_path.clone()) {
         Ok(n) => n,
         Err(e) => return abort(&config, EX_CONFIG, format!("NMOS: {e}")),
     };
+    // The channels to start with. Channel mode: OMT_CHANNELS_JSON, or the
+    // list the API left when the environment still holds the same seed.
+    // Numbered mode: inputs take the source the API set last time when the
+    // environment gives none.
+    let saved_path = config.state_dir.join("channels.json");
+    let mut start_list = config.channels.clone();
+    match &config.channels_seed {
+        Some(seed) => {
+            start_list = channel::initial(seed, start_list, Channels::load_saved(&saved_path));
+        }
+        None => {
+            let saved: Vec<String> = std::fs::read(config.state_dir.join("sources.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            for (i, c) in start_list
+                .iter_mut()
+                .filter(|c| c.direction == channel::Direction::Input)
+                .enumerate()
+            {
+                if c.source.is_empty() {
+                    c.source = saved.get(i).cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+    let config = Arc::new(config);
+    let channels = Channels::new(
+        api.clone(),
+        omt.clone(),
+        config.clone(),
+        shared.clone(),
+        node.clone(),
+    );
+    for c in &start_list {
+        if let Err(e) = channels.start(c) {
+            shared.stop.store(true, Ordering::Relaxed);
+            channels.join_all();
+            return abort(&config, EX_UNAVAILABLE, format!("{}: {e}", c.key()));
+        }
+    }
+    tracing::info!(
+        "{} channel(s){}",
+        start_list.len(),
+        if config.channels_seed.is_some() {
+            ", channel API enabled"
+        } else {
+            ""
+        }
+    );
+
+    // Discovered sources: the ones enabled at the last run are registered
+    // before the saved connections are restored, so they come back enabled.
+    let discovered = if config.discovered.enabled {
+        let d = Discovered::new(
+            api.clone(),
+            omt.clone(),
+            config.clone(),
+            shared.clone(),
+            node.clone(),
+        );
+        let _ = shared.discovered.set(d.clone());
+        d.load_saved();
+        Some(d)
+    } else {
+        None
+    };
+
     let saved = nmos::load_connections(&connections_path);
     if !saved.is_empty() {
         for (_, key, reason) in node.restore(saved).await {
@@ -186,27 +245,31 @@ async fn run(config: Config) -> ExitCode {
     let web_addr: SocketAddr = ([0, 0, 0, 0], config.web_port).into();
     let web_listener = match tokio::net::TcpListener::bind(web_addr).await {
         Ok(l) => l,
-        Err(e) => return abort(&config, EX_UNAVAILABLE, format!("cannot bind WEB_PORT {web_addr}: {e}")),
+        Err(e) => {
+            return abort(
+                &config,
+                EX_UNAVAILABLE,
+                format!("cannot bind WEB_PORT {web_addr}: {e}"),
+            )
+        }
     };
 
-    let mut threads = Vec::new();
-    for (i, x) in inputs.into_iter().enumerate() {
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("in-{}", i + 1))
-                .spawn(move || x.run())
-                .expect("input thread"),
-        );
-    }
-    for (i, x) in outputs.into_iter().enumerate() {
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("out-{}", i + 1))
-                .spawn(move || x.run())
-                .expect("output thread"),
-        );
-    }
     api::spawn_cpu_sampler(shared.clone());
+    let discovery_thread = match &discovered {
+        Some(d) => match d.spawn() {
+            Ok(t) => {
+                tracing::info!(
+                    "discovered sources: on (at most {}, {} received at once; exclude {:?})",
+                    config.discovered.max,
+                    config.discovered.max_running,
+                    config.discovered.exclude
+                );
+                Some(t)
+            }
+            Err(e) => return abort(&config, EX_UNAVAILABLE, format!("discovery thread: {e}")),
+        },
+        None => None,
+    };
 
     let app = api::App {
         config: config.clone(),
@@ -214,7 +277,7 @@ async fn run(config: Config) -> ExitCode {
         omt: omt.clone(),
         node: node.clone(),
         started: Instant::now(),
-        sources_path,
+        channels: channels.clone(),
     };
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let web = tokio::spawn(async move {
@@ -226,24 +289,42 @@ async fn run(config: Config) -> ExitCode {
     });
     let nmos_task = tokio::spawn(nmos_server.run());
     node.start_registration();
-    tracing::info!("web on {web_addr}, NMOS node {} on {}:{}", node.node_id(), node.host(), config.nmos_port);
+    tracing::info!(
+        "web on {web_addr}, NMOS node {} on {}:{}",
+        node.node_id(),
+        node.host(),
+        config.nmos_port
+    );
 
     let term = wait_for_signal().await;
     tracing::info!("shutting down");
     let deadline = config.shutdown_timeout;
     let sequence = async {
         shared.stop.store(true, Ordering::Relaxed);
+        let ch = channels.clone();
+        let d = discovered.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            for t in threads {
+            ch.join_all();
+            if let Some(t) = discovery_thread {
                 let _ = t.join();
+            }
+            if let Some(d) = d {
+                d.join_all();
             }
         })
         .await;
-        node.shutdown(deadline.saturating_sub(Duration::from_secs(1)).max(Duration::from_secs(1)))
-            .await;
+        node.shutdown(
+            deadline
+                .saturating_sub(Duration::from_secs(1))
+                .max(Duration::from_secs(1)),
+        )
+        .await;
         if cleanup {
             match domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
-                Ok(()) => tracing::info!("removed output domain {}", config.output_domain_dir.display()),
+                Ok(()) => tracing::info!(
+                    "removed output domain {}",
+                    config.output_domain_dir.display()
+                ),
                 Err(e) => tracing::error!("output domain cleanup failed: {e}"),
             }
         }
@@ -252,7 +333,10 @@ async fn run(config: Config) -> ExitCode {
         nmos_task.abort();
     };
     if tokio::time::timeout(deadline, sequence).await.is_err() {
-        tracing::error!("shutdown did not finish within SHUTDOWN_TIMEOUT_S ({} s)", deadline.as_secs());
+        tracing::error!(
+            "shutdown did not finish within SHUTDOWN_TIMEOUT_S ({} s)",
+            deadline.as_secs()
+        );
     }
     if term {
         ExitCode::from(EX_TERM)

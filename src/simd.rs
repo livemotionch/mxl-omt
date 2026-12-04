@@ -28,14 +28,21 @@ unsafe fn ld2(m: &[i8; 16]) -> __m256i {
 #[target_feature(enable = "ssse3,sse4.1")]
 pub unsafe fn unpack_words_u8_ssse3(src: &[u8], out: &mut [u8]) -> usize {
     let words = (src.len() / 4).min(out.len() / 3);
-    let steps = if out.len() >= 16 { ((out.len() - 16) / 12 + 1).min(words / 4) } else { 0 };
+    let steps = if out.len() >= 16 {
+        ((out.len() - 16) / 12 + 1).min(words / 4)
+    } else {
+        0
+    };
     unsafe {
         let m = _mm_set1_epi32(M);
         let two = _mm_set1_epi16(2);
         let order = ld(&U8_ORDER);
         for r in 0..steps {
             let v = _mm_loadu_si128(src.as_ptr().add(16 * r) as *const __m128i);
-            let lo = _mm_or_si128(_mm_and_si128(v, m), _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(v, 10), m), 16));
+            let lo = _mm_or_si128(
+                _mm_and_si128(v, m),
+                _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(v, 10), m), 16),
+            );
             let hi = _mm_and_si128(_mm_srli_epi32(v, 20), m);
             let lo = _mm_srli_epi16(_mm_add_epi16(lo, two), 2);
             let hi = _mm_srli_epi16(_mm_add_epi16(hi, two), 2);
@@ -56,7 +63,11 @@ const U8_ORDER: [i8; 16] = [0, 1, 8, 2, 3, 10, 4, 5, 12, 6, 7, 14, Z, Z, Z, Z];
 pub unsafe fn unpack_words_u8_avx2(src: &[u8], out: &mut [u8]) -> usize {
     let words = (src.len() / 4).min(out.len() / 3);
     // Round r writes 16 bytes at 24 r and at 24 r + 12.
-    let rounds = if out.len() >= 28 { ((out.len() - 28) / 24 + 1).min(words / 8) } else { 0 };
+    let rounds = if out.len() >= 28 {
+        ((out.len() - 28) / 24 + 1).min(words / 8)
+    } else {
+        0
+    };
     unsafe {
         let m = _mm256_set1_epi32(M);
         let two = _mm256_set1_epi16(2);

@@ -20,13 +20,11 @@ use crate::convert;
 use crate::mxlio::{self, Api, AudioReader, Clock};
 use crate::omt::{self, codec, OmtApi};
 use crate::reader::{Instances, Route, VideoInput};
-use crate::state::{lock, Shared};
+use crate::state::{lock, OutputSlot, Shared};
 
-pub fn labels(config: &Config, i: usize) -> (String, String) {
-    (
-        format!("{} Out {} Video", config.label, i + 1),
-        format!("{} Out {} Audio", config.label, i + 1),
-    )
+/// NMOS labels of an output with label `label`.
+pub fn labels(label: &str) -> (String, String) {
+    (format!("{label} Video"), format!("{label} Audio"))
 }
 
 #[derive(Default)]
@@ -37,12 +35,15 @@ struct Second {
 }
 
 pub struct Output {
-    i: usize,
+    slot: Arc<OutputSlot>,
+    omt: OmtApi,
+    /// The OMT sender (none while disabled) and the name it was made with
+    sender: Option<omt::Sender>,
+    sender_name: String,
     config: Arc<Config>,
     shared: Arc<Shared>,
     api: Api,
     clock: Clock,
-    sender: omt::Sender,
     rate: mxl_sys::Rational,
     arate: mxl_sys::Rational,
     period: u64,
@@ -63,21 +64,20 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn new(api: &Api, omt: &OmtApi, config: Arc<Config>, shared: Arc<Shared>, i: usize) -> Result<Output, String> {
-        let name = config.outputs[i].name.clone();
-        let sender = omt::Sender::new(omt, &name, config.out_quality)?;
-        let address = sender.address();
-        tracing::info!("out-{}: OMT sender {address:?}", i + 1);
-        {
-            let mut st = lock(&shared.outputs[i].status);
-            st.index = i + 1;
-            st.name = name;
-            st.address = address;
-            st.state = "no_route".into();
-        }
+    pub fn new(
+        api: &Api,
+        omt: &OmtApi,
+        config: Arc<Config>,
+        shared: Arc<Shared>,
+        slot: Arc<OutputSlot>,
+    ) -> Result<Output, String> {
         let f = config.format;
-        Ok(Output {
-            i,
+        let key = slot.key.clone();
+        let mut o = Output {
+            slot,
+            omt: omt.clone(),
+            sender: None,
+            sender_name: String::new(),
             rate: mxlio::rational(f.rate_n, f.rate_d),
             arate: mxlio::rational(48_000, 1),
             period: f.frame_ns(),
@@ -85,8 +85,7 @@ impl Output {
             shared,
             api: api.clone(),
             clock: Clock::new(api.clone()),
-            sender,
-            video: VideoInput::new(format!("out-{}", i + 1)),
+            video: VideoInput::new(key),
             instances: Instances::default(),
             audio_route: None,
             audio: None,
@@ -100,11 +99,61 @@ impl Output {
             connections: 0,
             sec: Second::default(),
             sec_start: Instant::now(),
-        })
+        };
+        o.check_sender()?;
+        Ok(o)
+    }
+
+    /// (Re)creates the OMT sender when the name changed or the output was
+    /// enabled; drops it when disabled (no OMT source announced).
+    fn check_sender(&mut self) -> Result<(), String> {
+        let enabled = self.slot.enabled.load(Ordering::Relaxed);
+        let name = lock(&self.slot.name).clone();
+        if !enabled {
+            if self.sender.take().is_some() {
+                tracing::info!("{}: disabled, OMT sender closed", self.slot.key);
+            }
+            self.sender_name.clear();
+            self.connections = 0;
+            let mut st = lock(&self.slot.status);
+            st.name = name;
+            st.address.clear();
+            st.connections = 0;
+            st.state = "disabled".into();
+            return Ok(());
+        }
+        if self.sender.is_some() && name == self.sender_name {
+            return Ok(());
+        }
+        self.sender = None;
+        let sender = omt::Sender::new(&self.omt, &name, self.config.out_quality);
+        let mut st = lock(&self.slot.status);
+        st.name = name.clone();
+        match sender {
+            Ok(sender) => {
+                let address = sender.address();
+                tracing::info!("{}: OMT sender {address:?}", self.slot.key);
+                st.address = address;
+                st.error = None;
+                if st.state.is_empty() || st.state == "disabled" {
+                    st.state = "no_route".into();
+                }
+                self.sender = Some(sender);
+                self.sender_name = name;
+                self.connections = 0;
+                Ok(())
+            }
+            Err(e) => {
+                st.address.clear();
+                st.error = Some(e.clone());
+                self.sender_name.clear();
+                Err(e)
+            }
+        }
     }
 
     fn routes(&mut self) {
-        let slot = &self.shared.outputs[self.i];
+        let slot = self.slot.clone();
         let rev = slot.revision.load(Ordering::Acquire);
         if rev == self.revision {
             return;
@@ -125,23 +174,30 @@ impl Output {
 
     pub fn run(mut self) {
         let mut n = self.clock.index_now(&self.rate) + 1;
-        while !self.shared.stopping() {
+        let mut retry = Instant::now();
+        while !self.shared.stopping() && !self.slot.stop.load(Ordering::Relaxed) {
             let t = self.clock.index_to_time(&self.rate, n);
             self.clock.sleep_until(t + 500_000);
             let now = self.clock.now();
             if now > t + 2 * self.period {
                 // Fell behind (a stall): skip to now.
                 let behind = self.clock.index_now(&self.rate);
-                lock(&self.shared.outputs[self.i].status).skipped += behind - n;
+                lock(&self.slot.status).skipped += behind - n;
                 n = behind;
                 continue;
             }
             self.routes();
-            // Nobody connected: keep the reader current, send nothing
-            // (libomt would encode every frame for no one).
-            if self.connections == 0 {
-                self.video.poll(&self.api, &mut self.instances, &self.clock, now);
-                lock(&self.shared.outputs[self.i].status).state = "idle".into();
+            if Instant::now() >= retry && self.check_sender().is_err() {
+                retry = Instant::now() + std::time::Duration::from_secs(1);
+            }
+            // Nobody connected (or disabled): keep the reader current, send
+            // nothing (libomt would encode every frame for no one).
+            if self.connections == 0 || self.sender.is_none() {
+                self.video
+                    .poll(&self.api, &mut self.instances, &self.clock, now);
+                if self.sender.is_some() {
+                    lock(&self.slot.status).state = "idle".into();
+                }
                 n += 1;
                 if self.sec_start.elapsed().as_secs_f64() >= 1.0 {
                     self.publish();
@@ -200,7 +256,7 @@ impl Output {
                 &self.frame_buf
             }
             None => {
-                let mut st = lock(&self.shared.outputs[self.i].status);
+                let mut st = lock(&self.slot.status);
                 st.black += 1;
                 drop(st);
                 if !self.config.out_idle_black {
@@ -229,7 +285,11 @@ impl Output {
             width: fw as i32,
             height: fh as i32,
             stride: (fw * 2) as i32,
-            flags: if out_codec == codec::P216 { omt::FLAG_HIGH_BIT_DEPTH } else { 0 },
+            flags: if out_codec == codec::P216 {
+                omt::FLAG_HIGH_BIT_DEPTH
+            } else {
+                0
+            },
             frame_rate_n: f.rate_n as i32,
             frame_rate_d: f.rate_d as i32,
             aspect_ratio: fw as f32 / fh.max(1) as f32,
@@ -238,11 +298,13 @@ impl Output {
             data_length: size as i32,
             ..Default::default()
         };
-        self.sender.send(&mut mf);
+        if let Some(sender) = &self.sender {
+            sender.send(&mut mf);
+        }
         self.sec.convert_ns += (t1 - t0).as_nanos() as u64;
         self.sec.send_ns += t1.elapsed().as_nanos() as u64;
         self.sec.frames += 1;
-        let mut st = lock(&self.shared.outputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.frames_sent += 1;
         st.state = serde_json::to_value(self.video.state)
             .ok()
@@ -262,18 +324,26 @@ impl Output {
                     .instances
                     .get(&self.api, &route.domain)
                     .and_then(|i| i.audio_reader(route.flow).map_err(|e| e.to_string()));
-                let mut st = lock(&self.shared.outputs[self.i].status);
+                let mut st = lock(&self.slot.status);
                 match r {
                     Ok(r) if r.rate.numerator == 48_000 && r.rate.denominator == 1 => {
-                        tracing::info!("out-{}: reading audio {} ({} channels)", self.i + 1, route.flow, r.channels);
+                        tracing::info!(
+                            "{}: reading audio {} ({} channels)",
+                            self.slot.key,
+                            route.flow,
+                            r.channels
+                        );
                         self.audio = Some(r);
                         st.audio_state = "ok".into();
                     }
-                    Ok(r) => st.audio_state = format!("unsupported: {} Hz (48 kHz only)", r.rate.numerator),
+                    Ok(r) => {
+                        st.audio_state =
+                            format!("unsupported: {} Hz (48 kHz only)", r.rate.numerator)
+                    }
                     Err(e) => st.audio_state = format!("waiting: {e}"),
                 }
             } else {
-                lock(&self.shared.outputs[self.i].status).audio_state = "no_route".into();
+                lock(&self.slot.status).audio_state = "no_route".into();
             }
         }
         let s0 = self.clock.time_to_index(&self.arate, src_t);
@@ -282,7 +352,11 @@ impl Output {
         if count == 0 || count > 48_000 {
             return;
         }
-        let channels = self.audio.as_ref().map_or(self.config.audio_channels, |r| r.channels).max(1);
+        let channels = self
+            .audio
+            .as_ref()
+            .map_or(self.config.audio_channels, |r| r.channels)
+            .max(1);
         self.audio_buf.resize(channels, Vec::new());
         let mut ok = false;
         if let Some(r) = &self.audio {
@@ -300,14 +374,14 @@ impl Output {
                         }
                     }
                     Err(e) => {
-                        lock(&self.shared.outputs[self.i].status).audio_state = format!("error: {e}");
+                        lock(&self.slot.status).audio_state = format!("error: {e}");
                         self.audio = None;
                         break;
                     }
                 }
             }
             if !ok {
-                lock(&self.shared.outputs[self.i].status).audio_gaps += 1;
+                lock(&self.slot.status).audio_gaps += 1;
             }
         } else if !self.config.out_idle_black {
             return;
@@ -331,22 +405,30 @@ impl Output {
             data_length: (channels * count * 4) as i32,
             ..Default::default()
         };
-        self.sender.send(&mut mf);
-        lock(&self.shared.outputs[self.i].status).audio_frames += 1;
+        if let Some(sender) = &self.sender {
+            sender.send(&mut mf);
+        }
+        lock(&self.slot.status).audio_frames += 1;
     }
 
     fn publish(&mut self) {
         let secs = self.sec_start.elapsed().as_secs_f64();
         let s = std::mem::take(&mut self.sec);
         self.sec_start = Instant::now();
-        let (v, a) = (self.sender.video_stats(), self.sender.audio_stats());
-        let mut st = lock(&self.shared.outputs[self.i].status);
+        let Some(sender) = &self.sender else {
+            let mut st = lock(&self.slot.status);
+            st.fps = 0.0;
+            st.connections = 0;
+            return;
+        };
+        let (v, a) = (sender.video_stats(), sender.audio_stats());
+        let mut st = lock(&self.slot.status);
         st.fps = s.frames as f64 / secs;
         if s.frames > 0 {
             st.convert_ms = s.convert_ns as f64 / s.frames as f64 / 1e6;
             st.send_ms = s.send_ns as f64 / s.frames as f64 / 1e6;
         }
-        self.connections = self.sender.connections();
+        self.connections = sender.connections();
         st.connections = self.connections;
         if self.connections == 0 {
             st.fps = 0.0;
@@ -360,7 +442,7 @@ impl Output {
         };
         st.omt_dropped = v.frames_dropped;
         if st.address.is_empty() {
-            st.address = self.sender.address();
+            st.address = sender.address();
         }
     }
 }

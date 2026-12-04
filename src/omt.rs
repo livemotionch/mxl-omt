@@ -141,7 +141,11 @@ fn fill(dst: &mut [c_char; 1024], s: &str) {
 }
 
 fn cstr(b: &[c_char; 1024]) -> String {
-    let bytes: Vec<u8> = b.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    let bytes: Vec<u8> = b
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -259,11 +263,15 @@ impl Omt {
 
     pub fn get_string(&self, name: &str) -> String {
         let mut buf = vec![0 as c_char; 1024];
-        let n = unsafe { (self.f.settings_get_string)(c(name).as_ptr(), buf.as_mut_ptr(), buf.len() as c_int) };
+        let n = unsafe {
+            (self.f.settings_get_string)(c(name).as_ptr(), buf.as_mut_ptr(), buf.len() as c_int)
+        };
         if n <= 0 {
             return String::new();
         }
-        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn set_integer(&self, name: &str, value: i32) {
@@ -286,12 +294,20 @@ unsafe impl Send for Receiver {}
 impl Receiver {
     /// Connect to `address` (`HOST (Name)` from discovery, or
     /// `omt://host:port`); it connects and reconnects in the background.
-    pub fn new(api: &OmtApi, address: &str, frame_types: c_int, preferred: c_int) -> Result<Receiver, String> {
+    pub fn new(
+        api: &OmtApi,
+        address: &str,
+        frame_types: c_int,
+        preferred: c_int,
+    ) -> Result<Receiver, String> {
         let h = unsafe { (api.f.receive_create)(c(address).as_ptr(), frame_types, preferred, 0) };
         if h.is_null() {
             return Err(format!("omt_receive_create({address}) failed"));
         }
-        Ok(Receiver { api: api.clone(), h })
+        Ok(Receiver {
+            api: api.clone(),
+            h,
+        })
     }
 
     /// The next frame of `types`, waiting up to `timeout_ms`. Valid until the
@@ -352,7 +368,10 @@ impl Sender {
         if h.is_null() {
             return Err(format!("omt_send_create({name}) failed"));
         }
-        let s = Sender { api: api.clone(), h };
+        let s = Sender {
+            api: api.clone(),
+            h,
+        };
         let mut info = SenderInfo::new("lm-mxl-omt", "Livemotion", env!("CARGO_PKG_VERSION"));
         unsafe { (api.f.send_setsenderinformation)(h, &mut *info) };
         Ok(s)
@@ -361,11 +380,14 @@ impl Sender {
     /// `HOST (Name)`.
     pub fn address(&self) -> String {
         let mut buf = vec![0 as c_char; 1024];
-        let n = unsafe { (self.api.f.send_getaddress)(self.h, buf.as_mut_ptr(), buf.len() as c_int) };
+        let n =
+            unsafe { (self.api.f.send_getaddress)(self.h, buf.as_mut_ptr(), buf.len() as c_int) };
         if n <= 0 {
             return String::new();
         }
-        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// Send a frame to every connected receiver. Returns the bytes sent.

@@ -47,7 +47,7 @@ async function setSource(n) {
 async function sources() {
   try {
     const list = await (await fetch('api/sources')).json();
-    document.getElementById('sources').innerHTML = list.map(s => `<option value="${esc(s)}">`).join('');
+    document.getElementById('sources').innerHTML = list.map(s => `<option value="${esc(s.name)}">`).join('');
   } catch (e) {}
 }
 function route(r) { return r ? `<span class="small">${esc(r.flow).slice(0, 8)}… in ${esc(r.domain)}</span>` : '<span class="small">–</span>'; }

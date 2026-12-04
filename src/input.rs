@@ -28,21 +28,21 @@ use crate::config::{Config, LossMode};
 use crate::convert::{self, Planar};
 use crate::mxlio::{self, flowdef, Api, Clock, Instance, RawWriter};
 use crate::omt::{self, codec, OmtApi};
-use crate::state::{lock, Shared};
+use crate::state::{lock, InputSlot, Shared};
 
-pub fn video_flow_id(seed: &str, i: usize) -> uuid::Uuid {
-    mxl_nmos::ids::derive_id(seed, &format!("in-{}/video/mxl-flow", i + 1))
+/// MXL flow ids of the input with key `key` (`in-<id>`; `in-1` for the
+/// first of `OMT_INPUTS`, as before channels).
+pub fn video_flow_id(seed: &str, key: &str) -> uuid::Uuid {
+    mxl_nmos::ids::derive_id(seed, &format!("{key}/video/mxl-flow"))
 }
 
-pub fn audio_flow_id(seed: &str, i: usize) -> uuid::Uuid {
-    mxl_nmos::ids::derive_id(seed, &format!("in-{}/audio/mxl-flow", i + 1))
+pub fn audio_flow_id(seed: &str, key: &str) -> uuid::Uuid {
+    mxl_nmos::ids::derive_id(seed, &format!("{key}/audio/mxl-flow"))
 }
 
-pub fn labels(config: &Config, i: usize) -> (String, String) {
-    (
-        format!("{} In {} Video", config.label, i + 1),
-        format!("{} In {} Audio", config.label, i + 1),
-    )
+/// NMOS labels of an input or output with label `label`.
+pub fn labels(label: &str) -> (String, String) {
+    (format!("{label} Video"), format!("{label} Audio"))
 }
 
 const AUDIO_RATE: (u32, u32) = (48_000, 1);
@@ -73,7 +73,7 @@ struct Second {
 }
 
 pub struct Input {
-    i: usize,
+    slot: Arc<InputSlot>,
     config: Arc<Config>,
     shared: Arc<Shared>,
     omt: OmtApi,
@@ -114,24 +114,25 @@ impl Input {
         domain: &Path,
         config: Arc<Config>,
         shared: Arc<Shared>,
-        i: usize,
+        slot: Arc<InputSlot>,
     ) -> Result<Input, String> {
         let inst = Instance::new(api, domain)?;
         let f = config.format;
-        let (vl, al) = labels(&config, i);
+        let label = lock(&slot.label).clone();
+        let (vl, al) = labels(&label);
         let vdef = flowdef::video(
-            video_flow_id(&config.seed, i),
+            video_flow_id(&config.seed, &slot.key),
             &vl,
-            &format!("OMT input {} (lm-mxl-omt)", i + 1),
+            &format!("OMT input {label} (lm-mxl-omt)"),
             &config.nmos_label,
             &f,
             false,
         );
         let (video, _) = inst.writer(&vdef).map_err(|e| format!("{vl}: {e}"))?;
         let adef = flowdef::audio(
-            audio_flow_id(&config.seed, i),
+            audio_flow_id(&config.seed, &slot.key),
             &al,
-            &format!("OMT input {} audio (lm-mxl-omt)", i + 1),
+            &format!("OMT input {label} audio (lm-mxl-omt)"),
             &config.nmos_label,
             config.audio_channels,
         );
@@ -140,14 +141,13 @@ impl Input {
         let mut black = vec![0u8; convert::v210_frame_bytes(w, h)];
         convert::v210_black(w, h, &mut black);
         {
-            let mut st = lock(&shared.inputs[i].status);
-            st.index = i + 1;
+            let mut st = lock(&slot.status);
             st.video_flow = video.id().to_string();
             st.audio_flow = audio.id().to_string();
             st.state = "no_source".into();
         }
         Ok(Input {
-            i,
+            slot,
             channels: config.audio_channels,
             rate: mxlio::rational(f.rate_n, f.rate_d),
             arate: mxlio::rational(AUDIO_RATE.0, AUDIO_RATE.1),
@@ -180,11 +180,15 @@ impl Input {
     }
 
     pub fn run(mut self) {
-        while !self.shared.stopping() {
+        while !self.shared.stopping() && !self.slot.stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
             self.check_source();
             // Wait for a frame at most until the next grain may need filling.
             let now = self.clock.now();
-            let next_fill = self.clock.index_to_time(&self.rate, self.clock.index_now(&self.rate) + 1) + self.period / 2;
+            let next_fill = self
+                .clock
+                .index_to_time(&self.rate, self.clock.index_now(&self.rate) + 1)
+                + self.period / 2;
             let timeout_ms = ((next_fill.saturating_sub(now)) / 1_000_000).clamp(1, 40) as i32;
             if self.receiver.is_some() {
                 let got = self
@@ -211,11 +215,11 @@ impl Input {
     }
 
     fn check_source(&mut self) {
-        let want = lock(&self.shared.inputs[self.i].source).clone();
+        let want = self.slot.wanted();
         if want == self.source {
             return;
         }
-        tracing::info!("in-{}: source {:?}", self.i + 1, want);
+        tracing::info!("{}: source {:?}", self.slot.key, want);
         self.receiver = None;
         self.source = want.clone();
         self.timing = None;
@@ -227,11 +231,16 @@ impl Input {
             self.last_frame = None;
         }
         {
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             st.source = want.clone();
             st.error = None;
             st.sender = None;
-            st.state = if want.is_empty() { "no_source" } else { "connecting" }.into();
+            st.state = if want.is_empty() {
+                "no_source"
+            } else {
+                "connecting"
+            }
+            .into();
         }
         if want.is_empty() {
             return;
@@ -248,15 +257,15 @@ impl Input {
                 }
                 self.receiver = Some(r);
             }
-            Err(e) => lock(&self.shared.inputs[self.i].status).error = Some(e),
+            Err(e) => lock(&self.slot.status).error = Some(e),
         }
     }
 
     fn set_error(&self, e: Option<String>) {
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         if st.error != e {
             if let Some(e) = &e {
-                tracing::warn!("in-{}: {e}", self.i + 1);
+                tracing::warn!("{}: {e}", self.slot.key);
             }
             st.error = e;
         }
@@ -300,7 +309,9 @@ impl Input {
                     // land in time with a delay that puts this frame a
                     // grain earlier (a delay picked in a startup burst).
                     let shorter = t.win_max + extra;
-                    if shorter < t.delay && (ts_ns + shorter).div_euclid(p) < (ts_ns + t.delay).div_euclid(p) {
+                    if shorter < t.delay
+                        && (ts_ns + shorter).div_euclid(p) < (ts_ns + t.delay).div_euclid(p)
+                    {
                         t.delay = shorter;
                         resync = true;
                     }
@@ -312,7 +323,7 @@ impl Input {
         }
         if resync {
             self.av_shift = None;
-            lock(&self.shared.inputs[self.i].status).resyncs += 1;
+            lock(&self.slot.status).resyncs += 1;
         }
         let d = self.timing.as_ref().unwrap().delay;
         // Plausible TAI stamps (this bridge's senders): report the transit.
@@ -330,7 +341,7 @@ impl Input {
         self.sec.frames_in += 1;
         let (fw, fh) = (f.width.max(0) as usize, f.height.max(0) as usize);
         {
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             st.frames_received += 1;
             st.codec = Some(codec::name(f.codec));
             st.width = fw as u32;
@@ -341,9 +352,14 @@ impl Input {
                 format!("{:.2}", f.frame_rate_n as f64 / f.frame_rate_d as f64)
             });
             st.interlaced = f.flags & omt::FLAG_INTERLACED != 0;
-            st.video_ts_phase_ms = (f.timestamp.saturating_mul(100)).rem_euclid(self.period as i64) as f64 / 1e6;
+            st.video_ts_phase_ms =
+                (f.timestamp.saturating_mul(100)).rem_euclid(self.period as i64) as f64 / 1e6;
             if st.sender.is_none() {
-                st.sender = self.receiver.as_ref().and_then(|r| r.sender_info()).map(|(p, m, v)| format!("{m} {p} {v}"));
+                st.sender = self
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| r.sender_info())
+                    .map(|(p, m, v)| format!("{m} {p} {v}"));
             }
         }
         if f.data.is_null() || f.data_length <= 0 || fw == 0 || fh == 0 {
@@ -359,27 +375,34 @@ impl Input {
                 t.delay += (now_idx as i64 - j as i64) * self.period as i64;
             }
             self.av_shift = None;
-            lock(&self.shared.inputs[self.i].status).resyncs += 1;
+            lock(&self.slot.status).resyncs += 1;
             j = now_idx;
         }
         if j <= self.last_written {
             // A second frame for a grain already written, or too late.
-            lock(&self.shared.inputs[self.i].status).dropped += 1;
+            lock(&self.slot.status).dropped += 1;
             return;
         }
         // Convert to v210 (into `held`, which is also what a repeat writes).
         let t0 = Instant::now();
-        let data = unsafe { std::slice::from_raw_parts(f.data as *const u8, f.data_length as usize) };
+        let data =
+            unsafe { std::slice::from_raw_parts(f.data as *const u8, f.data_length as usize) };
         let stride = f.stride.max(0) as usize;
         let p216 = f.codec == codec::P216 || f.codec == codec::PA16;
         let uyvy = f.codec == codec::UYVY || f.codec == codec::UYVA;
         let need = if p216 { stride * fh * 2 } else { stride * fh };
         let mut scaled = false;
         let ok = if !(p216 || uyvy) {
-            self.set_error(Some(format!("OMT format {} is not supported (UYVY, P216)", codec::name(f.codec))));
+            self.set_error(Some(format!(
+                "OMT format {} is not supported (UYVY, P216)",
+                codec::name(f.codec)
+            )));
             false
         } else if data.len() < need || stride < 2 * fw {
-            self.set_error(Some(format!("short frame: {} bytes for {fw}x{fh} stride {stride}", data.len())));
+            self.set_error(Some(format!(
+                "short frame: {} bytes for {fw}x{fh} stride {stride}",
+                data.len()
+            )));
             false
         } else if (fw, fh) == (self.w, self.h) {
             if p216 {
@@ -390,7 +413,8 @@ impl Input {
             true
         } else if self.config.in_scale {
             self.planar_in.load(data, stride, fw, fh, p216);
-            self.planar_in.scale_into(&mut self.planar_out, self.w, self.h);
+            self.planar_in
+                .scale_into(&mut self.planar_out, self.w, self.h);
             self.planar_out.to_v210(&mut self.held);
             scaled = true;
             true
@@ -405,20 +429,20 @@ impl Input {
         self.sec.converts += 1;
         if !ok {
             self.have_held = false;
-            lock(&self.shared.inputs[self.i].status).state = "unsupported".into();
+            lock(&self.slot.status).state = "unsupported".into();
             return;
         }
-        if lock(&self.shared.inputs[self.i].status).error.is_some() {
+        if lock(&self.slot.status).error.is_some() {
             self.set_error(None);
         }
-        lock(&self.shared.inputs[self.i].status).scaled = scaled;
+        lock(&self.slot.status).scaled = scaled;
         // Grains between the last written and this one that the filler
         // didn't reach yet: the previous frame (still in `held` only if
         // the conversion went elsewhere, so this writes the new one).
         if self.last_written > 0 && j > self.last_written + 1 && j - self.last_written <= 3 {
             for k in self.last_written + 1..j {
                 self.write_video(k, false);
-                lock(&self.shared.inputs[self.i].status).repeated += 1;
+                lock(&self.slot.status).repeated += 1;
             }
         }
         self.have_held = true;
@@ -440,7 +464,7 @@ impl Input {
         if lat.abs() < 10_000.0 {
             self.sec.latency_sum += lat;
         }
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.state = "ok".into();
     }
 
@@ -453,7 +477,7 @@ impl Input {
             Ok(()) => {
                 self.last_written = index;
                 self.sec.grains += 1;
-                let mut st = lock(&self.shared.inputs[self.i].status);
+                let mut st = lock(&self.slot.status);
                 st.grains_written += 1;
                 if black {
                     st.black += 1;
@@ -466,14 +490,19 @@ impl Input {
     fn on_audio(&mut self, f: &omt::MediaFrame) {
         let arrival = self.clock.now();
         {
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             st.audio_frames += 1;
             st.audio_rate = f.sample_rate.max(0) as u32;
             st.audio_channels = f.channels.max(0) as u32;
             st.audio_samples = f.samples_per_channel.max(0) as u32;
-            st.audio_ts_phase_ms = (f.timestamp.saturating_mul(100)).rem_euclid(self.period as i64) as f64 / 1e6;
+            st.audio_ts_phase_ms =
+                (f.timestamp.saturating_mul(100)).rem_euclid(self.period as i64) as f64 / 1e6;
         }
-        if f.codec != codec::FPA1 || f.sample_rate != 48_000 || f.data.is_null() || f.samples_per_channel <= 0 {
+        if f.codec != codec::FPA1
+            || f.sample_rate != 48_000
+            || f.data.is_null()
+            || f.samples_per_channel <= 0
+        {
             return;
         }
         let n = f.samples_per_channel as usize;
@@ -488,19 +517,23 @@ impl Input {
         let s0 = self.clock.time_to_index(&self.arate, target);
         let data = unsafe { std::slice::from_raw_parts(f.data as *const f32, n * ch) };
         let mut skip = 0usize;
-        let slip = if std::mem::take(&mut self.audio_realign) { 0 } else { AUDIO_SLIP };
+        let slip = if std::mem::take(&mut self.audio_realign) {
+            0
+        } else {
+            AUDIO_SLIP
+        };
         let start = match self.next_sample {
             Some(next) if (s0 as i64 - next as i64).abs() <= slip => next,
             Some(next) if s0 > next && s0 - next < 48_000 => {
                 // A gap: silence up to the new position.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 self.write_silence(next, (s0 - next) as usize);
                 s0
             }
             Some(next) if s0 < next => {
                 // Before what is written (MXL writes only forward): the
                 // part after it, if any.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 if next - s0 >= n as u64 {
                     return;
                 }
@@ -509,7 +542,7 @@ impl Input {
             }
             Some(_) => {
                 // Far ahead (more than a second): start there.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 s0
             }
             None => s0,
@@ -519,18 +552,24 @@ impl Input {
             return;
         }
         let channels = self.channels;
-        let r = self.audio.write_samples(start + count as u64, count, |slices| {
-            for (c, (a, b)) in slices.iter_mut().enumerate().take(channels) {
-                let src: &[f32] = if c < ch { &data[c * n + skip..(c + 1) * n] } else { &[] };
-                let la = a.len();
-                for (k, v) in a.iter_mut().enumerate() {
-                    *v = src.get(k).copied().unwrap_or(0.0);
+        let r = self
+            .audio
+            .write_samples(start + count as u64, count, |slices| {
+                for (c, (a, b)) in slices.iter_mut().enumerate().take(channels) {
+                    let src: &[f32] = if c < ch {
+                        &data[c * n + skip..(c + 1) * n]
+                    } else {
+                        &[]
+                    };
+                    let la = a.len();
+                    for (k, v) in a.iter_mut().enumerate() {
+                        *v = src.get(k).copied().unwrap_or(0.0);
+                    }
+                    for (k, v) in b.iter_mut().enumerate() {
+                        *v = src.get(la + k).copied().unwrap_or(0.0);
+                    }
                 }
-                for (k, v) in b.iter_mut().enumerate() {
-                    *v = src.get(la + k).copied().unwrap_or(0.0);
-                }
-            }
-        });
+            });
         match r {
             Ok(()) => {
                 self.next_sample = Some(start + count as u64);
@@ -557,7 +596,7 @@ impl Input {
             done += c;
         }
         self.next_sample = Some(start + count as u64);
-        lock(&self.shared.inputs[self.i].status).audio_silence += 1;
+        lock(&self.slot.status).audio_silence += 1;
     }
 
     /// Fill grains (and audio) nobody wrote.
@@ -566,7 +605,11 @@ impl Input {
         let now_idx = self.clock.index_now(&self.rate);
         // Grain k is filled once TAI passed t(k+1) + half a period.
         let t_now_idx = self.clock.index_to_time(&self.rate, now_idx);
-        let due = if now >= t_now_idx + self.period / 2 { now_idx.saturating_sub(1) } else { now_idx.saturating_sub(2) };
+        let due = if now >= t_now_idx + self.period / 2 {
+            now_idx.saturating_sub(1)
+        } else {
+            now_idx.saturating_sub(2)
+        };
         if self.last_written + 8 < due {
             self.last_written = due.saturating_sub(1);
         }
@@ -574,12 +617,17 @@ impl Input {
             let k = self.last_written + 1;
             let hold = self.have_held
                 && self.config.in_loss == LossMode::Hold
-                && self.last_frame.is_some_and(|t| t.elapsed() < self.config.in_hold);
+                && self
+                    .last_frame
+                    .is_some_and(|t| t.elapsed() < self.config.in_hold);
             self.write_video(k, !hold);
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             if hold {
                 st.repeated += 1;
-                if self.last_frame.is_some_and(|t| t.elapsed().as_millis() > 3 * self.period as u128 / 1_000_000) {
+                if self
+                    .last_frame
+                    .is_some_and(|t| t.elapsed().as_millis() > 3 * self.period as u128 / 1_000_000)
+                {
                     st.state = "holding".into();
                 }
             } else if !self.source.is_empty() && st.state != "unsupported" {
@@ -592,9 +640,13 @@ impl Input {
             }
         }
         // Audio: silence when none came for 100 ms, up to a grain ago.
-        let quiet = self.last_audio.is_none_or(|t| t.elapsed().as_millis() > 100);
+        let quiet = self
+            .last_audio
+            .is_none_or(|t| t.elapsed().as_millis() > 100);
         if quiet {
-            let end = self.clock.time_to_index(&self.arate, now.saturating_sub(self.period));
+            let end = self
+                .clock
+                .time_to_index(&self.arate, now.saturating_sub(self.period));
             let start = match self.next_sample {
                 Some(n) if n < end && end - n < 48_000 => n,
                 Some(n) if n >= end => return,
@@ -614,10 +666,14 @@ impl Input {
             Some(r) => (Some(r.video_stats()), Some(r.audio_stats())),
             None => (None, None),
         };
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.fps_in = s.frames_in as f64 / secs;
         st.fps_out = s.grains as f64 / secs;
-        st.convert_ms = if s.converts > 0 { s.convert_ns as f64 / s.converts as f64 / 1e6 } else { 0.0 };
+        st.convert_ms = if s.converts > 0 {
+            s.convert_ns as f64 / s.converts as f64 / 1e6
+        } else {
+            0.0
+        };
         if s.transit_n > 0 {
             st.transit_ms = Some(s.transit_sum / s.transit_n as f64);
             st.transit_max_ms = Some(s.transit_max);

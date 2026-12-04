@@ -285,7 +285,10 @@ impl VideoInput {
                     // Not there: the newest complete grain, if newer than
                     // the last one drawn.
                     if let Ok(head) = o.reader.head() {
-                        let newer = self.last.as_ref().is_none_or(|(l, st)| *st || head > l.index);
+                        let newer = self
+                            .last
+                            .as_ref()
+                            .is_none_or(|(l, st)| *st || head > l.index);
                         if head < index && newer {
                             if let Ok(Some(g)) = o.reader.grain(head) {
                                 if !g.invalid() {
@@ -320,7 +323,11 @@ impl VideoInput {
             self.stale = None;
             self.last = Some((g, false));
             self.last_new = now;
-            self.state = if late { InputState::Holding } else { InputState::Ok };
+            self.state = if late {
+                InputState::Holding
+            } else {
+                InputState::Ok
+            };
         } else if let Some(_) = &self.last {
             if now.saturating_sub(self.last_new) > hold_max_ns {
                 self.counters.missed += 1;
@@ -337,7 +344,11 @@ impl VideoInput {
             return None;
         }
         let (grain, in_stale) = self.last?;
-        let o = if in_stale { self.stale.as_ref() } else { self.open.as_ref() }?;
+        let o = if in_stale {
+            self.stale.as_ref()
+        } else {
+            self.open.as_ref()
+        }?;
         Some(InputFrame {
             grain,
             width: o.flow.width,

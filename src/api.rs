@@ -1,14 +1,15 @@
 //! Web UI, JSON API, health and Prometheus metrics on `WEB_PORT`.
 //!
 //! - `GET /` the status page; `GET /api/status` everything as JSON
-//! - `GET /api/sources` OMT sources discovery knows
+//! - `GET /api/sources` OMT sources discovery knows, `[{name, url}]`
 //! - `PUT /api/inputs/{n}` `{"source": "HOST (Name)" | "omt://host:port" | ""}`
+//! - `GET|POST /api/v1/channels`, `GET|PUT|DELETE /api/v1/channels/{id}`
+//! - `GET /api/v1/discovered` the discovered sources (`OMT_DISCOVERED`)
 //! - `GET /livez`, `/readyz`, `/metrics`
 //!
 //! Unauthenticated, like the other mxl-stack functions: keep it on a
 //! protected network (the test VM puts Caddy with basic auth in front).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,9 +20,10 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::channels::{ChannelError, Channels};
 use crate::config::Config;
 use crate::omt::OmtApi;
-use crate::state::{lock, Shared};
+use crate::state::{lock, InputStatus, Shared};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!(env!("OMT_UI_HTML"));
@@ -33,7 +35,7 @@ pub struct App {
     pub omt: OmtApi,
     pub node: mxl_nmos::Node,
     pub started: Instant,
-    pub sources_path: PathBuf,
+    pub channels: Arc<Channels>,
 }
 
 pub fn router(app: App) -> Router {
@@ -41,7 +43,13 @@ pub fn router(app: App) -> Router {
         .route("/", get(|| async { Html(UI) }))
         .route("/api/status", get(status))
         .route("/api/sources", get(sources))
+        .route("/api/v1/discovered", get(discovered))
         .route("/api/inputs/{n}", put(set_input))
+        .route("/api/v1/channels", get(channels_list).post(channel_create))
+        .route(
+            "/api/v1/channels/{id}",
+            get(channel_get).put(channel_update).delete(channel_delete),
+        )
         .route("/livez", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
@@ -49,8 +57,18 @@ pub fn router(app: App) -> Router {
 }
 
 async fn status(State(app): State<App>) -> Json<serde_json::Value> {
-    let inputs: Vec<_> = app.shared.inputs.iter().map(|s| lock(&s.status).clone()).collect();
-    let outputs: Vec<_> = app.shared.outputs.iter().map(|s| lock(&s.status).clone()).collect();
+    let inputs: Vec<_> = app
+        .shared
+        .inputs()
+        .iter()
+        .map(|s| lock(&s.status).clone())
+        .collect();
+    let outputs: Vec<_> = app
+        .shared
+        .outputs()
+        .iter()
+        .map(|s| lock(&s.status).clone())
+        .collect();
     let (cpu, threads) = lock(&app.shared.cpu).clone();
     let c = &app.config;
     Json(json!({
@@ -60,6 +78,7 @@ async fn status(State(app): State<App>) -> Json<serde_json::Value> {
         "label": c.nmos_label,
         "nmos": {"node_id": app.node.node_id(), "registered": app.node.is_registered(), "port": c.nmos_port},
         "output_domain": {"id": c.output_domain_id, "path": c.output_domain_dir},
+        "channel_api": app.channels.dynamic(),
         "settings": {
             "in_loss": c.in_loss, "in_hold_ms": c.in_hold.as_millis() as u64,
             "in_delay_ms": c.in_delay_ns / 1_000_000, "in_scale": c.in_scale,
@@ -71,12 +90,28 @@ async fn status(State(app): State<App>) -> Json<serde_json::Value> {
         "threads": threads,
         "inputs": inputs,
         "outputs": outputs,
+        "discovered": app.shared.discovered.get().map(|d| d.list()),
     }))
 }
 
-async fn sources(State(app): State<App>) -> Json<Vec<String>> {
+/// The discovered sources (`OMT_DISCOVERED`): `{enabled, sources: [...]}`.
+async fn discovered(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(match app.shared.discovered.get() {
+        Some(d) => json!({"enabled": true, "sources": d.list()}),
+        None => json!({"enabled": false, "sources": []}),
+    })
+}
+
+async fn sources(State(app): State<App>) -> Json<serde_json::Value> {
     let omt = app.omt.clone();
-    Json(tokio::task::spawn_blocking(move || omt.discover()).await.unwrap_or_default())
+    let list = tokio::task::spawn_blocking(move || omt.discover())
+        .await
+        .unwrap_or_default();
+    Json(serde_json::Value::Array(
+        list.into_iter()
+            .map(|name| json!({"name": name, "url": ""}))
+            .collect(),
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -84,27 +119,113 @@ struct SetInput {
     source: String,
 }
 
-async fn set_input(State(app): State<App>, Path(n): Path<usize>, Json(body): Json<SetInput>) -> Response {
-    let Some(slot) = n.checked_sub(1).and_then(|i| app.shared.inputs.get(i)) else {
-        return (StatusCode::NOT_FOUND, "no such input").into_response();
-    };
+async fn set_input(
+    State(app): State<App>,
+    Path(n): Path<usize>,
+    Json(body): Json<SetInput>,
+) -> Response {
     let source = body.source.trim().to_string();
-    *lock(&slot.source) = source.clone();
-    let all: Vec<String> = app.shared.inputs.iter().map(|s| lock(&s.source).clone()).collect();
-    if let Err(e) = std::fs::write(&app.sources_path, serde_json::to_vec_pretty(&all).unwrap_or_default()) {
-        tracing::error!("saving {}: {e}", app.sources_path.display());
+    let ch = app.channels.clone();
+    let src = source.clone();
+    match tokio::task::spawn_blocking(move || ch.set_input_source(n, &src)).await {
+        Ok(Ok(())) => Json(json!({"input": n, "source": source})).into_response(),
+        Ok(Err(e)) => channel_error(e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    Json(json!({"input": n, "source": source})).into_response()
+}
+
+fn channel_error(e: ChannelError) -> Response {
+    let code = StatusCode::from_u16(e.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(json!({"error": e.1}))).into_response()
+}
+
+/// Runs a channel change off the async runtime (it may join a thread).
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ChannelError> + Send + 'static,
+) -> Result<T, ChannelError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(ChannelError(500, e.to_string())))
+}
+
+async fn channels_list(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(serde_json::Value::Array(app.channels.list()))
+}
+
+async fn channel_get(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.channels.get(&id) {
+        Some(c) => Json(c).into_response(),
+        None => channel_error(ChannelError(404, format!("no channel {id:?}"))),
+    }
+}
+
+async fn channel_create(State(app): State<App>, Json(body): Json<serde_json::Value>) -> Response {
+    let ch = app.channels.clone();
+    match blocking(move || ch.create(&body)).await {
+        Ok(c) => (StatusCode::CREATED, Json(c)).into_response(),
+        Err(e) => channel_error(e),
+    }
+}
+
+async fn channel_update(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let ch = app.channels.clone();
+    match blocking(move || ch.update(&id, &body)).await {
+        Ok(c) => Json(c).into_response(),
+        Err(e) => channel_error(e),
+    }
+}
+
+async fn channel_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let ch = app.channels.clone();
+    match blocking(move || ch.delete(&id)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => channel_error(e),
+    }
 }
 
 async fn metrics(State(app): State<App>) -> Response {
     use std::fmt::Write;
     let mut m = String::new();
     let (cpu, _) = lock(&app.shared.cpu).clone();
-    let _ = writeln!(m, "# TYPE lm_mxl_omt_cpu_percent gauge\nlm_mxl_omt_cpu_percent {cpu:.1}");
-    for s in &app.shared.inputs {
-        let st = lock(&s.status).clone();
-        let l = format!("input=\"{}\"", st.index);
+    let _ = writeln!(
+        m,
+        "# TYPE lm_mxl_omt_cpu_percent gauge\nlm_mxl_omt_cpu_percent {cpu:.1}"
+    );
+    let mut ins: Vec<(String, InputStatus)> = app
+        .shared
+        .inputs()
+        .iter()
+        .map(|s| {
+            let st = lock(&s.status).clone();
+            (format!("input=\"{}\",id=\"{}\"", st.index, st.id), st)
+        })
+        .collect();
+    if let Some(d) = app.shared.discovered.get() {
+        ins.extend(d.running().into_iter().map(|st| {
+            (
+                format!(
+                    "input=\"discovered\",id=\"{}\",source=\"{}\"",
+                    st.id,
+                    st.source.replace('\\', "\\\\").replace('"', "\\\"")
+                ),
+                st,
+            )
+        }));
+    }
+    let _ = writeln!(
+        m,
+        "# TYPE lm_mxl_omt_discovered_running gauge\nlm_mxl_omt_discovered_running {}",
+        app.shared
+            .discovered
+            .get()
+            .map(|d| d.running().len())
+            .unwrap_or(0)
+    );
+    for (l, st) in ins {
         for (k, v) in [
             ("frames_received_total", st.frames_received as f64),
             ("grains_written_total", st.grains_written as f64),
@@ -121,9 +242,9 @@ async fn metrics(State(app): State<App>) -> Response {
             let _ = writeln!(m, "lm_mxl_omt_in_{k}{{{l}}} {v}");
         }
     }
-    for s in &app.shared.outputs {
+    for s in app.shared.outputs() {
         let st = lock(&s.status).clone();
-        let l = format!("output=\"{}\"", st.index);
+        let l = format!("output=\"{}\",id=\"{}\"", st.index, st.id);
         for (k, v) in [
             ("frames_sent_total", st.frames_sent as f64),
             ("late_total", st.late as f64),
@@ -153,7 +274,10 @@ pub fn spawn_cpu_sampler(shared: Arc<Shared>) {
                 let (l, r) = (s.find('(')?, s.rfind(')')?);
                 let name = s[l + 1..r].to_string();
                 let f: Vec<&str> = s[r + 2..].split(' ').collect();
-                Some((name, f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?))
+                Some((
+                    name,
+                    f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?,
+                ))
             };
             let mut prev: std::collections::HashMap<String, u64> = Default::default();
             let mut prev_total = None;
@@ -170,7 +294,8 @@ pub fn spawn_cpu_sampler(shared: Arc<Shared>) {
                         if let Some((name, t)) = read(&e.path()) {
                             let tid = e.file_name().to_string_lossy().into_owned();
                             if let Some(p) = prev.get(&tid) {
-                                *by_name.entry(name).or_default() += (t.saturating_sub(*p)) as f64 / tick / dt * 100.0;
+                                *by_name.entry(name).or_default() +=
+                                    (t.saturating_sub(*p)) as f64 / tick / dt * 100.0;
                             }
                             now.insert(tid, t);
                         }
@@ -182,7 +307,8 @@ pub fn spawn_cpu_sampler(shared: Arc<Shared>) {
                     _ => 0.0,
                 };
                 prev_total = total;
-                let mut threads: Vec<(String, f64)> = by_name.into_iter().filter(|(_, v)| *v >= 0.5).collect();
+                let mut threads: Vec<(String, f64)> =
+                    by_name.into_iter().filter(|(_, v)| *v >= 0.5).collect();
                 threads.sort_by(|a, b| b.1.total_cmp(&a.1));
                 *lock(&shared.cpu) = (cpu, threads);
             }
