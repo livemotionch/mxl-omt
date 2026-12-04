@@ -13,6 +13,9 @@
 //! - Tags on the Senders: `urn:x-livemotion:source` (the full OMT name, the
 //!   key a controller groups by), `…:source-name` (the name in brackets),
 //!   `…:source-host` (the machine), `…:offline` while discovery lost it.
+//! - libomt's discovery never forgets a source, so one being received is
+//!   there while its frames come: after 3 s without frames it counts as
+//!   gone, whatever discovery lists.
 //! - A source discovery no longer lists for `OMT_DISCOVERED_GRACE_S` is
 //!   removed, **unless a Sender of it is enabled**: then it stays, tagged
 //!   offline, and its input writes black and silence (as any input whose
@@ -95,7 +98,16 @@ pub fn glob(pattern: &str, text: &str) -> bool {
 struct Running {
     slot: Arc<InputSlot>,
     thread: JoinHandle<()>,
+    /// Frames received at the last tick, and when they last grew: libomt's
+    /// discovery never forgets a source, so a source being received is
+    /// there while frames come, whatever discovery says
+    frames: u64,
+    last_frame: Instant,
 }
+
+/// A source being received counts as gone after this long without frames
+/// (then the grace time runs as for one discovery lost).
+const NO_FRAMES: Duration = Duration::from_secs(3);
 
 struct Entry {
     name: String,
@@ -224,9 +236,24 @@ impl Discovered {
 
     /// One round: read the list, register, tag, remove, stop.
     pub fn tick(&self) {
-        let listed = self.listed();
+        let mut listed = self.listed();
         let now = Instant::now();
         let mut entries = lock(&self.entries);
+        // A source being received is there while its frames come: libomt
+        // keeps listing a source after it went away.
+        for e in entries.values_mut() {
+            let Some(r) = e.run.as_mut() else { continue };
+            let frames = lock(&r.slot.status).frames_received;
+            if frames != r.frames {
+                r.frames = frames;
+                r.last_frame = now;
+            }
+            if now.saturating_duration_since(r.last_frame) < NO_FRAMES {
+                listed.insert(e.name.clone());
+            } else {
+                listed.remove(&e.name);
+            }
+        }
         let view: Vec<EntryView> = entries
             .iter()
             .map(|(k, e)| EntryView {
@@ -339,7 +366,12 @@ impl Discovered {
                 .spawn(move || input.run())
                 .map_err(|e| e.to_string())?;
             tracing::info!("{base}: receiving {:?} ({:?})", e.name, a.cause);
-            e.run = Some(Running { slot, thread });
+            e.run = Some(Running {
+                slot,
+                thread,
+                frames: 0,
+                last_frame: Instant::now(),
+            });
         }
         if video {
             e.video = a.master_enable;

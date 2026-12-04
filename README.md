@@ -125,6 +125,9 @@ keeps running for `OMT_DISCOVERED_LINGER_S`, then stops and its flows go.
   `urn:x-livemotion:source-name` (the name in brackets),
   `urn:x-livemotion:source-host` (the machine), `urn:x-livemotion:offline`
   (`true`) while discovery has lost it.
+- libomt's discovery never forgets a source (it stays listed after it went
+  away), so a source being received counts as gone after 3 s without
+  frames, whatever discovery lists; unrouted ones stay offered.
 - A source gone from discovery for `OMT_DISCOVERED_GRACE_S` is removed
   **unless one of its Senders is enabled**: then it stays, tagged offline,
   writes black and silence and reconnects by itself when it is back.
